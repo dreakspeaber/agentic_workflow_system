@@ -1,4 +1,4 @@
-"""Native MCP server exposing pub/sub tools over the shared Redis bus.
+"""Native MCP server: pub/sub, artifact CRUD, and objective decomposition tools.
 
 External MCP servers stay independent; agents (or the backend) can still fan
 their activity onto the same bus via these tools or the REST API.
@@ -12,6 +12,16 @@ from typing import Any
 
 from mcp.server import MCPServer
 
+from agentic_workflow_system.mcp_server.artifact_tools import register_artifact_tools
+from agentic_workflow_system.mcp_server.objective_tools import register_objective_tools
+from agentic_workflow_system.services.artifacts import (
+    ArtifactStore,
+    get_artifact_store,
+)
+from agentic_workflow_system.services.objectives import (
+    ObjectiveService,
+    get_objective_service,
+)
 from agentic_workflow_system.services.pubsub import (
     MessageSource,
     PubSubBridge,
@@ -36,14 +46,24 @@ def create_bridge() -> PubSubBridge:
     )
 
 
-def build_mcp_server(bridge: PubSubBridge | None = None) -> MCPServer[Any]:
-    """Build an :class:`MCPServer` with pub/sub tools bound to ``bridge``."""
+def build_mcp_server(
+    bridge: PubSubBridge | None = None,
+    *,
+    artifacts: ArtifactStore | None = None,
+    objectives: ObjectiveService | None = None,
+) -> MCPServer[Any]:
+    """Build an :class:`MCPServer` with pub/sub, artifact, and objective tools."""
     bridge = bridge or create_bridge()
+    artifacts = artifacts or get_artifact_store()
+    objectives = objectives or get_objective_service(bridge=bridge)
+
     server = MCPServer(
-        name="agentic-workflow-pubsub",
+        name="agentic-workflow-native",
         instructions=(
-            "Publish and subscribe on the shared Redis bus used by the backend, "
-            "this native MCP server, and external MCP servers."
+            "Native tools for the agentic workflow system: shared Redis pub/sub, "
+            "CRUD for any artifact/info created on a step, and objective "
+            "decomposition that plans high-level work then Prefect-runs and "
+            "adapts steps from each work-run result."
         ),
     )
 
@@ -133,6 +153,8 @@ def build_mcp_server(bridge: PubSubBridge | None = None) -> MCPServer[Any]:
             "mcp": mcp_channel(sid),
             "external_mcp": external_mcp_channel(sid),
             "service": service_channel(service),
+            "artifacts": service_channel("artifacts"),
+            "objectives": service_channel("objectives"),
             "system": system_channel("health"),
             "custom_example": channel("custom", scope, entity_id),
         }
@@ -153,6 +175,8 @@ def build_mcp_server(bridge: PubSubBridge | None = None) -> MCPServer[Any]:
             "envelope_id": envelope.id,
         }
 
+    register_artifact_tools(server, artifacts, bridge)
+    register_objective_tools(server, objectives)
     return server
 
 

@@ -126,8 +126,12 @@ async def subscribe(
     """Server-Sent Events stream of envelopes on ``channel``."""
 
     async def event_stream() -> Any:
+        # Open the subscription before the first await so the client is
+        # registered even if Redis/memory has not delivered a message yet.
+        stream = bridge.subscribe(channel_name, patterns=patterns)
         try:
-            async for envelope in bridge.subscribe(channel_name, patterns=patterns):
+            yield ": subscribed\n\n"
+            async for envelope in stream:
                 data = envelope.model_dump_json()
                 yield f"event: message\ndata: {data}\n\n"
         except asyncio.CancelledError:

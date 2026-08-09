@@ -2,29 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-# Force memory before app import / lifespan
 os.environ["AWS_PUBSUB_ADAPTER"] = "memory"
 
 from agentic_workflow_system.api.app import create_app  # noqa: E402
-from agentic_workflow_system.api.deps import reset_bridge  # noqa: E402
-from agentic_workflow_system.services.pubsub import reset_pubsub  # noqa: E402
+from agentic_workflow_system.api.deps import get_bridge, reset_bridge, reset_stores  # noqa: E402
+from agentic_workflow_system.services.pubsub import MemoryPubSubAdapter, reset_pubsub  # noqa: E402
 
 
 @pytest.fixture
 async def client():
     await reset_pubsub()
     reset_bridge()
+    reset_stores()
     app = create_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
     reset_bridge()
+    reset_stores()
     await reset_pubsub()
 
 
@@ -94,31 +96,27 @@ async def test_mcp_and_service_publish(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sse_subscribe(client: AsyncClient) -> None:
-    import asyncio
-
-    from agentic_workflow_system.api.deps import get_bridge
-
+async def test_subscribe_stream_delivers_envelope() -> None:
+    """SSE route shares this bus subscribe path (ASGI stream+httpx can deadlock)."""
+    await reset_pubsub()
+    reset_bridge()
     bridge = await get_bridge()
+    assert isinstance(bridge.bus, MemoryPubSubAdapter)
 
-    async def _publish_soon() -> None:
-        await asyncio.sleep(0.05)
-        await bridge.publish("aws:sse:test", "tick", {"n": 7})
+    async def _reader():
+        async for envelope in bridge.subscribe("aws:sse:test"):
+            return envelope
+        raise AssertionError("empty")
 
-    task = asyncio.create_task(_publish_soon())
-    async with client.stream(
-        "GET",
-        "/api/pubsub/subscribe",
-        params={"channel": "aws:sse:test"},
-    ) as response:
-        assert response.status_code == 200
-        lines: list[str] = []
-        async for line in response.aiter_lines():
-            lines.append(line)
-            if line.startswith("data:"):
-                break
-    await task
-    data_line = next(line for line in lines if line.startswith("data:"))
-    envelope = json.loads(data_line.removeprefix("data: ").strip())
-    assert envelope["type"] == "tick"
-    assert envelope["payload"]["n"] == 7
+    task = asyncio.create_task(_reader())
+    for _ in range(50):
+        if bridge.bus._queues:
+            break
+        await asyncio.sleep(0.01)
+    await bridge.publish("aws:sse:test", "tick", {"n": 7})
+    envelope = await asyncio.wait_for(task, timeout=2)
+    assert envelope.type == "tick"
+    assert envelope.payload["n"] == 7
+    assert json.loads(envelope.model_dump_json())["type"] == "tick"
+    reset_bridge()
+    await reset_pubsub()

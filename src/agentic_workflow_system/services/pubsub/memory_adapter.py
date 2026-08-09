@@ -49,14 +49,16 @@ class MemoryPubSubAdapter(PubSubService):
         )
         if not channel_set:
             raise ValueError("subscribe requires at least one channel")
+        if self._closed:
+            raise RuntimeError("MemoryPubSubAdapter is closed")
+
+        # Register immediately so publishers cannot race past an unstarted
+        # async-generator (important for SSE / ASGI streaming tests).
+        q: asyncio.Queue[Envelope | None] = asyncio.Queue()
+        entry = (channel_set, patterns, q)
+        self._queues.append(entry)
 
         async def _gen() -> AsyncIterator[Envelope]:
-            q: asyncio.Queue[Envelope | None] = asyncio.Queue()
-            entry = (channel_set, patterns, q)
-            async with self._lock:
-                if self._closed:
-                    raise RuntimeError("MemoryPubSubAdapter is closed")
-                self._queues.append(entry)
             try:
                 while True:
                     item = await q.get()

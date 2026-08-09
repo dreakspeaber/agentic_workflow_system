@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from agentic_workflow_system.api.deps import get_bridge, reset_bridge
-from agentic_workflow_system.api.routes import health, pubsub
+from agentic_workflow_system.api.deps import get_bridge, reset_bridge, reset_stores
+from agentic_workflow_system.api.routes import artifacts, health, objectives, pubsub
 from agentic_workflow_system.services.pubsub import reset_pubsub
 
 
@@ -19,6 +19,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         reset_bridge()
+        reset_stores()
         await reset_pubsub()
 
 
@@ -34,6 +35,8 @@ def create_app() -> FastAPI:
     )
     app.include_router(health.router)
     app.include_router(pubsub.router)
+    app.include_router(artifacts.router)
+    app.include_router(objectives.router)
     return app
 
 
