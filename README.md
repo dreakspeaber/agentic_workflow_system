@@ -1,6 +1,7 @@
 # Agentic Workflow System
 
-Backend services for agentic workflows.
+Backend services, base API, and native MCP server for agentic workflows — wired
+together by a Redis pub/sub bus.
 
 ## Layout
 
@@ -8,12 +9,33 @@ Backend services for agentic workflows.
 src/agentic_workflow_system/
   services/
     llm_generate/          # LLM multimodal generate service
-      interface.py         # Contract + shared request/response models
-      aioboto3_adapter.py  # Amazon Bedrock (+ Polly for voice out)
-      google_genai_adapter.py
+    pubsub/                # Shared Redis / memory pub-sub bus
+      interface.py         # Envelope + PubSubService contract
+      redis_adapter.py
+      memory_adapter.py
+      channels.py          # aws:<domain>:… naming helpers
+      bridge.py            # Backend ↔ MCP façade
+      external_mcp.py      # Wrap external MCP tool traffic onto the bus
+  api/                     # FastAPI base backend
+  mcp/                     # Native MCP server (pubsub_* tools)
+
+tests/
+  services/
+    test_registry.py
+    llm_generate/
+    pubsub/
+  api/
+  mcp/
 ```
 
-Each service lives in its own package with an `interface.py` and one or more adapters that satisfy that interface.
+Each service lives in its own package with an `interface.py` and one or more
+adapters. The pub/sub bus is the cross-process fabric used by:
+
+| Participant | How it joins the bus |
+|-------------|----------------------|
+| Backend API / services | `PubSubBridge` + `/api/pubsub/*` |
+| Native MCP server | `pubsub_*` tools (`python -m agentic_workflow_system.mcp`) |
+| External MCP servers | REST publish, native MCP tools, or `ExternalMcpBusRelay.wrap_call` |
 
 ## Install
 
@@ -21,11 +43,86 @@ Each service lives in its own package with an `interface.py` and one or more ada
 pip install -e ".[dev]"
 ```
 
+Optional Redis (defaults to in-memory when unset):
+
+```bash
+export REDIS_URL=redis://localhost:6379/0
+# or force an adapter:
+export AWS_PUBSUB_ADAPTER=memory   # | redis
+```
+
+## Pub/sub
+
+Channel convention: `aws:<domain>:<scope>:<id>`
+
+```python
+from agentic_workflow_system.services.pubsub import (
+    create_pubsub,
+    PubSubBridge,
+    MessageSource,
+    events_channel,
+    mcp_channel,
+)
+
+bus = create_pubsub()          # redis if REDIS_URL else memory
+await bus.connect()
+bridge = PubSubBridge(bus, component_id="api", source=MessageSource.BACKEND)
+
+await bridge.publish(events_channel("run", "r1"), "run_started", {"runId": "r1"})
+await bridge.publish_mcp_event("native", "ready", {})
+await bridge.publish_mcp_event("playwright", "tool_call", {"tool": "navigate"}, external=True)
+```
+
+### Backend API
+
+```bash
+python -m agentic_workflow_system.api
+# aws-api
+```
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/health` | Liveness + bus ping |
+| GET | `/api/pubsub/channels` | Well-known channel names |
+| POST | `/api/pubsub/publish` | Publish an envelope |
+| POST | `/api/pubsub/mcp/publish` | Publish on MCP / external MCP channels |
+| POST | `/api/pubsub/service/publish` | Publish on a service channel |
+| GET | `/api/pubsub/subscribe?channel=…` | SSE stream of envelopes |
+
+### Native MCP server
+
+```bash
+python -m agentic_workflow_system.mcp
+# AWS_MCP_TRANSPORT=stdio|sse|streamable-http (default streamable-http)
+# AWS_MCP_PORT=3200
+```
+
+Tools: `pubsub_publish`, `pubsub_publish_mcp`, `pubsub_wait`,
+`pubsub_channel_helpers`, `pubsub_ping`.
+
+### External MCP
+
+External servers do not need this package installed. Options:
+
+1. HTTP `POST /api/pubsub/mcp/publish` with `"external": true`
+2. Call native MCP `pubsub_publish_mcp(external=true, …)`
+3. From the backend, wrap tool invocations:
+
+```python
+from agentic_workflow_system.services.pubsub.external_mcp import ExternalMcpBusRelay
+
+relay = ExternalMcpBusRelay(bridge, server_id="playwright")
+result = await relay.wrap_call("navigate", {"url": "..."}, my_mcp_caller)
+```
+
 ## LLM generate
 
-Supports:
-
-- **text + media → text** conversation
-- **voice + media → voice and/or text**
-
+Supports text + media → text and voice + media → voice and/or text.
 Adapters: `Aioboto3LLMGenerateAdapter`, `GoogleGenaiLLMGenerateAdapter`.
+See `services/llm_generate/test_kit`.
+
+## Tests
+
+```bash
+AWS_PUBSUB_ADAPTER=memory pytest
+```
