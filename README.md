@@ -12,9 +12,16 @@ src/agentic_workflow_system/
       aioboto3_adapter.py  # Amazon Bedrock (+ Polly for voice out)
       google_genai_adapter.py
       test_kit/            # Interface cases + adapter run → structured results
+
+tests/
+  services/
+    test_registry.py       # SERVICE_MODULES registry checks
+    llm_generate/          # one test module per service
+      test_interface.py
+      test_kit.py
 ```
 
-Each service lives in its own package with an `interface.py` and one or more adapters that satisfy that interface.
+Each service lives in its own package with an `interface.py` and one or more adapters that satisfy that interface. Tests mirror that: one module under `tests/services/<service>/` per service.
 
 ## Install
 

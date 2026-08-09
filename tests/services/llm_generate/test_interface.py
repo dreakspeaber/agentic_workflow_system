@@ -1,9 +1,10 @@
+"""Unit tests for the ``llm_generate`` interface models and registry helpers."""
+
 from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
 
-from agentic_workflow_system.services import SERVICE_MODULES
 from agentic_workflow_system.services.llm_generate import (
     ADAPTERS,
     ContentPart,
@@ -21,11 +22,6 @@ from agentic_workflow_system.services.llm_generate.interface import (
 )
 
 
-def test_service_registry_includes_llm_generate() -> None:
-    names = {module.__name__.rsplit(".", 1)[-1] for module in SERVICE_MODULES}
-    assert "llm_generate" in names
-
-
 def test_adapters_registered() -> None:
     assert set(ADAPTERS) == {"aioboto3", "google_genai"}
     assert get_adapter("aioboto3").name == "aioboto3"
@@ -36,7 +32,10 @@ def test_content_part_requires_exactly_one_payload() -> None:
     with pytest.raises(ValidationError):
         ContentPart()
     with pytest.raises(ValidationError):
-        ContentPart(text="hi", media=MediaBlob(kind=MediaKind.IMAGE, mime_type="image/png", data=b"x"))
+        ContentPart(
+            text="hi",
+            media=MediaBlob(kind=MediaKind.IMAGE, mime_type="image/png", data=b"x"),
+        )
 
 
 def test_voice_helper_and_request_modalities() -> None:
@@ -53,7 +52,9 @@ def test_voice_helper_and_request_modalities() -> None:
                     voice,
                     ContentPart.from_text("What did I say?"),
                     ContentPart.from_media(
-                        MediaBlob(kind=MediaKind.IMAGE, mime_type="image/png", data=b"\x89PNG")
+                        MediaBlob(
+                            kind=MediaKind.IMAGE, mime_type="image/png", data=b"\x89PNG"
+                        )
                     ),
                 ],
             ),
