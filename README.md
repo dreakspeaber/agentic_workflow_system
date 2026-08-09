@@ -9,37 +9,22 @@ together by a Redis pub/sub bus.
 src/agentic_workflow_system/
   services/
     llm_generate/          # LLM multimodal generate service
-      interface.py         # Contract + shared request/response models
-      aioboto3_adapter.py  # Amazon Bedrock (+ Polly for voice out)
-      google_genai_adapter.py
-      test_kit/            # Interface cases + adapter run → structured results
     pubsub/                # Shared Redis / memory pub-sub bus
-      interface.py         # Envelope + PubSubService contract
-      redis_adapter.py
-      memory_adapter.py
-      channels.py          # aws:<domain>:… naming helpers
-      bridge.py            # Backend ↔ MCP façade
-      external_mcp.py      # Wrap external MCP tool traffic onto the bus
+    artifacts/             # CRUD for step/run artifacts & info
+    objectives/            # High-level plan → Prefect adaptive run
   api/                     # FastAPI base backend
-  mcp/                     # Native MCP server (pubsub_* tools)
+  mcp_server/              # Native MCP server (pubsub / artifact / objective tools)
 
 tests/
   services/
-    test_registry.py       # SERVICE_MODULES registry checks
-    llm_generate/
-    pubsub/
   api/
-  mcp/
+  mcp_server/
 ```
-
-Each service lives in its own package with an `interface.py` and one or more
-adapters. Tests mirror that: one module under `tests/services/<service>/` per
-service. The pub/sub bus is the cross-process fabric used by:
 
 | Participant | How it joins the bus |
 |-------------|----------------------|
 | Backend API / services | `PubSubBridge` + `/api/pubsub/*` |
-| Native MCP server | `pubsub_*` tools (`python -m agentic_workflow_system.mcp`) |
+| Native MCP server | tools via `python -m agentic_workflow_system.mcp_server` |
 | External MCP servers | REST publish, native MCP tools, or `ExternalMcpBusRelay.wrap_call` |
 
 ## Install
@@ -56,6 +41,66 @@ export REDIS_URL=redis://localhost:6379/0
 export AWS_PUBSUB_ADAPTER=memory   # | redis
 ```
 
+## Artifacts (step / run info)
+
+Any info produced on a workflow step is stored as an artifact (`info`,
+`document`, `plan`, `result`, `error`, …). CRUD is available on the native MCP
+server and the REST API.
+
+| MCP tool | REST |
+|----------|------|
+| `artifact_create` | `POST /api/artifacts` |
+| `artifact_get` | `GET /api/artifacts/{id}` |
+| `artifact_update` | `PATCH /api/artifacts/{id}` |
+| `artifact_delete` | `DELETE /api/artifacts/{id}` |
+| `artifact_list` | `GET /api/artifacts` |
+
+```python
+from agentic_workflow_system.services.artifacts import (
+    ArtifactCreate,
+    create_artifact_store,
+)
+
+store = create_artifact_store()
+await store.create(
+    ArtifactCreate(run_id="r1", step_id="s1", name="draft", content={"text": "…"})
+)
+```
+
+## Objective decomposition (plan → Prefect → adapt)
+
+1. **Decompose** the request into a high-level plan of work items.
+2. **Prefect** runs ready work items one at a time.
+3. After each **work-run result**, adapt the remaining path (retry, insert
+   follow-ups/repairs, rewire dependencies, complete, or abort).
+4. Plans and step results are persisted as artifacts.
+
+| MCP tool | REST |
+|----------|------|
+| `objective_create` | `POST /api/objectives` |
+| `objective_get` | `GET /api/objectives/{id}` |
+| `objective_list` | `GET /api/objectives` |
+| `objective_decompose` | `POST /api/objectives/{id}/decompose` |
+| `objective_run` | `POST /api/objectives/{id}/run` |
+| `objective_get_plan` | `GET /api/objectives/plans/{plan_id}` |
+
+```python
+from agentic_workflow_system.services.objectives import (
+    ObjectiveCreate,
+    create_objective_service,
+)
+
+svc = create_objective_service()
+obj = await svc.create(ObjectiveCreate(request="- Research\n- Draft\n- Verify"))
+await svc.decompose(obj.id)
+finished = await svc.run(obj.id)   # Prefect adaptive loop
+```
+
+Planner mode: `AWS_OBJECTIVE_PLANNER=heuristic` (default) or `llm`.
+
+Inject a custom work-item handler to call tools / LLMs; the default handler
+records a success artifact per step.
+
 ## Pub/sub
 
 Channel convention: `aws:<domain>:<scope>:<id>`
@@ -66,16 +111,12 @@ from agentic_workflow_system.services.pubsub import (
     PubSubBridge,
     MessageSource,
     events_channel,
-    mcp_channel,
 )
 
-bus = create_pubsub()          # redis if REDIS_URL else memory
+bus = create_pubsub()
 await bus.connect()
 bridge = PubSubBridge(bus, component_id="api", source=MessageSource.BACKEND)
-
-await bridge.publish(events_channel("run", "r1"), "run_started", {"runId": "r1"})
-await bridge.publish_mcp_event("native", "ready", {})
-await bridge.publish_mcp_event("playwright", "tool_call", {"tool": "navigate"}, external=True)
+await bridge.publish(events_channel("objective", "o1"), "objective_started", {})
 ```
 
 ### Backend API
@@ -93,25 +134,20 @@ python -m agentic_workflow_system.api
 | POST | `/api/pubsub/mcp/publish` | Publish on MCP / external MCP channels |
 | POST | `/api/pubsub/service/publish` | Publish on a service channel |
 | GET | `/api/pubsub/subscribe?channel=…` | SSE stream of envelopes |
+| * | `/api/artifacts` | Artifact CRUD |
+| * | `/api/objectives` | Objective create / decompose / run |
 
 ### Native MCP server
 
 ```bash
-python -m agentic_workflow_system.mcp
+python -m agentic_workflow_system.mcp_server
 # AWS_MCP_TRANSPORT=stdio|sse|streamable-http (default streamable-http)
 # AWS_MCP_PORT=3200
 ```
 
-Tools: `pubsub_publish`, `pubsub_publish_mcp`, `pubsub_wait`,
-`pubsub_channel_helpers`, `pubsub_ping`.
+Tools: `pubsub_*`, `artifact_*`, `objective_*`.
 
 ### External MCP
-
-External servers do not need this package installed. Options:
-
-1. HTTP `POST /api/pubsub/mcp/publish` with `"external": true`
-2. Call native MCP `pubsub_publish_mcp(external=true, …)`
-3. From the backend, wrap tool invocations:
 
 ```python
 from agentic_workflow_system.services.pubsub.external_mcp import ExternalMcpBusRelay
@@ -122,35 +158,7 @@ result = await relay.wrap_call("navigate", {"url": "..."}, my_mcp_caller)
 
 ## LLM generate
 
-Supports:
-
-- **text + media → text** conversation
-- **voice + media → voice and/or text**
-
 Adapters: `Aioboto3LLMGenerateAdapter`, `GoogleGenaiLLMGenerateAdapter`.
-
-### Interface test kit
-
-`llm_generate.test_kit` defines cases against `LLMGenerateService`. Run them on any
-adapter that satisfies the interface and get structured results:
-
-```python
-from agentic_workflow_system.services.llm_generate import get_adapter
-from agentic_workflow_system.services.llm_generate.test_kit import (
-    run_on_adapter,
-    run_on_adapters,
-    run_registered_adapters,
-)
-
-report = await run_on_adapter(get_adapter("google_genai", api_key="..."))
-assert report.ok
-print(report.summary())
-
-suite = await run_on_adapters([get_adapter("aioboto3"), get_adapter("google_genai")])
-print(suite.model_dump_json(indent=2))
-```
-
-Offline / CI (fake adapter, no credentials):
 
 ```bash
 python -m agentic_workflow_system.services.llm_generate.test_kit --fake-only --json
